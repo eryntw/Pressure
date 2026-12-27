@@ -8,7 +8,9 @@
 #'   detection.
 #' @param directions Neighbourhood rule for patch and edge detection (4 or 8).
 #'
-#' @return A one-row tibble with per-species GISfrag summary stats.
+#' @return A one-row tibble with per-species GISfrag summary stats. Suitable
+#'   area is given in both hectares and square kilometres, and excludes
+#'   patches smaller than `min_patch_ha`.
 summarise_edge <- function(path,
                            target_crs,
                            min_patch_ha = 36,
@@ -33,6 +35,7 @@ summarise_edge <- function(path,
         n_suitable_cells = 0,
         n_edge_cells = NA_real_,
         suitable_area_ha = 0,
+        suitable_area_km2 = 0,
         gisfrag_mean_m = NA_real_
       )
     )
@@ -66,6 +69,7 @@ summarise_edge <- function(path,
         n_suitable_cells = 0,
         n_edge_cells = NA_real_,
         suitable_area_ha = 0,
+        suitable_area_km2 = 0,
         gisfrag_mean_m = NA_real_
       )
     )
@@ -82,11 +86,14 @@ summarise_edge <- function(path,
   n_edge <- terra::global(edge_only, "sum", na.rm = TRUE)[1, 1]
   gisfrag_mean <- terra::global(suitable_dist, "mean", na.rm = TRUE)[1, 1]
   
+  suitable_area_ha <- n_suitable * cell_area_ha
+  
   tibble::tibble(
     species = species_id,
     n_suitable_cells = n_suitable,
     n_edge_cells = n_edge,
-    suitable_area_ha = n_suitable * cell_area_ha,
+    suitable_area_ha = suitable_area_ha,
+    suitable_area_km2 = suitable_area_ha / 100,
     gisfrag_mean_m = gisfrag_mean
   )
 }
