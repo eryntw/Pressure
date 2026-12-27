@@ -1,38 +1,40 @@
-# score_redlist.R
-
 #' Score population trend and IUCN conservation status
 #'
 #' Converts IUCN population trend and Red List category into numeric scores
 #' suitable for threat or vulnerability analyses.
 #'
-#' @param data A data frame
-#' @param trend_col Column containing population trend
-#' @param status_col Column containing IUCN Red List status
+#' @param data A data frame.
+#' @param trend_col Column containing population trend.
+#' @param status_col Column containing IUCN Red List status.
+#' @param unknown_trend Score given to an assessed species whose trend is
+#' "Unknown" or missing. Default 2 (same as stable); use `NA_real_` to treat
+#' it as missing.
 #'
-#' @return The input data frame with two new columns:
-#'   - pop_trend_score
-#'   - redlist_score
+#' @return The input data frame with three new columns:
+#'   `trend_score`, `status_score` and `TrendxStatus`.
 #'
 #' @details
 #' Population trend scoring:
-#'   Decreasing = 2, Stable = 1, Increasing = 0
+#'   Decreasing = 3, Stable = 2, Increasing = 1, Unknown = `unknown_trend`
 #'
-#' IUCN status scoring:
-#'   CR = 4, EN = 3, VU = 2, NT = 1, LC = 0
+#' IUCN status scoring (legacy codes mapped by [clean_redlist_code()]):
+#'   CR = 5, EN = 4, VU = 3, NT = 2, LC = 1
 #'
-#' Unknown or missing values are scored as 0.
-
-score_trend_status <- function(data, trend_col, status_col){
+#' Species not assessed (code `NA`, "NA", "NE" or blank) get `NA` for all
+#' three scores. `DD`, `EX` and `EW` get `NA` for `status_score` and
+#' `TrendxStatus`, since they are not threat categories.
+#' @export
+score_trend_status <- function(data, trend_col, status_col, unknown_trend = 2){
   
   trend_col  <- rlang::ensym(trend_col)
   status_col <- rlang::ensym(status_col)
   
-  # ---- lookup tables ----
+  # Step 1: Lookup tables ----------
   trend_lookup <- c(
     "decreasing" = 3,
     "stable"     = 2,
     "increasing" = 1,
-    "unknown" = 2
+    "unknown"    = unknown_trend
   )
   
   status_lookup <- c(
@@ -43,27 +45,27 @@ score_trend_status <- function(data, trend_col, status_col){
     "LC" = 1
   )
   
-  data %>%
+  data |>
     dplyr::mutate(
       
-      # ---- population trend ----
-      trend_score =
-        trend_lookup[
-          stringr::str_to_lower(as.character(!!trend_col))
-        ] %>%
-        unname() %>%
-        tidyr::replace_na(0),
+      # Step 2: Flag assessed species ----------
+      .code     = clean_redlist_code(!!status_col),
+      .assessed = !is.na(.code),
       
-      # ---- red list status ----
-      status_score =
-        status_lookup[
-          toupper(as.character(!!status_col))
-        ] %>%
-        unname() %>%
-        tidyr::replace_na(0),
+      # Step 3: Population trend (missing trend = unknown) ----------
+      .trend = stringr::str_to_lower(trimws(as.character(!!trend_col))),
+      .trend = dplyr::coalesce(.trend, "unknown"),
+      trend_score = dplyr::if_else(
+        .assessed,
+        unname(trend_lookup[.trend]),
+        NA_real_
+      ),
       
-      # ---- combined ----
-      TrendxStatus = trend_score*status_score
+      # Step 4: Red List status (DD, EX, EW and not assessed fall to NA) ----------
+      status_score = unname(status_lookup[.code]),
       
-    )
+      # Step 5: Combined ----------
+      TrendxStatus = trend_score * status_score
+    ) |>
+    dplyr::select(-c(.code, .assessed, .trend))
 }

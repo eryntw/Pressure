@@ -9,21 +9,9 @@
 
 get_iucn_threat <- function(api, genus, species) {
   
-  assess <- tryCatch(
-    {
-      iucnredlist::assessments_by_name(api, genus, species)
-    },
-    error = function(e) {
-      data.frame()
-    }
-  )
-  
-  if (nrow(assess) == 0) {
-    message("No IUCN assessment found for ", genus, " ", species)
-    return(list(main = NULL, syms = NULL))
-  }
-  
-  assess_id <- assess$assessment_id[1]
+  # latest global assessment only; NULL if there isn't one
+  assess_id <- get_global_assessment_id(api, genus, species)
+  if (is.null(assess_id)) return(list(main = NULL, syms = NULL))
   dat <- iucnredlist::assessment_data_many(api, assessment_ids = assess_id)
   
   safe_extract <- \(dat, element, required_cols = NULL) {

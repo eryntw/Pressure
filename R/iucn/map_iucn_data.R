@@ -1,16 +1,12 @@
 #' Retrieve IUCN Red List data with synonym retry
 #'
-#' Queries the IUCN API for a list of search_term and returns the cleaned
-#' main search_term records. Species that are not found are automatically
-#' re-queried using a synonym lookup table.
+#' Queries the IUCN API for a list of species and returns the cleaned main
+#' records. Species that are not found are automatically re-queried using a
+#' synonym lookup table. Every returned record keeps the name it was originally
+#' requested under (`search_term`), including records found via a synonym.
 #'
-#' The function expects a species list containing Genus and Species
-#' columns and a column `search_term` with the binomial name
-#' ("Genus species").
-#'
-#' @param splist A data frame containing species names. Must include
-#'   columns `Genus`, `Species`
-#' @param api An authenticated IUCN API object.
+#' @param splist A data frame containing species names. Must include columns
+#'   `Genus` and `Species`. `search_term` ("Genus species") is built from them.
 #' @param synonym_path File path to a CSV containing synonym mappings.
 #'   The CSV must include columns `id` (original name) and `name_bi`
 #'   (accepted binomial name).
@@ -19,45 +15,24 @@
 #'   `main` and `syms`. Defaults to `get_iucn_threat`. Can be swapped
 #'   for `get_iucn_habitat` or any compatible function.
 #' @param sci_name_col Character, name of the column in `query_fn`'s `main`
-#'   output that holds the scientific name to join back to `splist`'s
-#'   `search_term`. Defaults to `"scientific_name"`. Set this explicitly
-#'   if `query_fn`'s `taxon` element names that column differently.
-#' @param pause Numeric, seconds to wait between each API call, to respect
+#'   output that holds the scientific name IUCN uses. Checked for existence
+#'   only; joins use `search_term`. Defaults to `"scientific_name"`.
+#' @param pause Numeric, seconds to wait before each API call, to respect
 #'   IUCN's rate limit. Default 1.
+#' @param max_retries Integer, attempts per species when rate-limited (429).
 #'
 #' @return A list with two elements:
 #' \describe{
-#'   \item{iucn_data}{Data frame of all successfully retrieved IUCN records}
-#'   \item{splist_iucn}{Original species list joined with IUCN data}
-#' }
-#'
-#' @details
-#' The function:
-#' \enumerate{
-#'   \item Queries IUCN for each species using `query_fn`, throttled by `pause`
-#'   \item Extracts valid "main" species records
-#'   \item Identifies species not found
-#'   \item Matches them to a synonym table
-#'   \item Re-queries the API using accepted names, also throttled
+#'   \item{iucn_data}{All retrieved IUCN records, plus `search_term` (the
+#'     original name) and `iucn_name_source` ("direct" or "synonym")}
+#'   \item{splist_iucn}{Original species list joined with `iucn_data`}
 #' }
 #'
 #' @examples
 #' \dontrun{
-#' # Default: uses get_iucn_threat, join on "scientific_name"
 #' output <- map_iucn_data(
 #'   splist       = species_list,
-#'   api          = api,
 #'   synonym_path = "data/synonyms.csv"
-#' )
-#'
-#' # Swap to get_iucn_habitat, with a different join column name
-#' output <- map_iucn_data(
-#'   splist       = species_list,
-#'   api          = api,
-#'   synonym_path = "data/synonyms.csv",
-#'   query_fn     = get_iucn_habitat,
-#'   sci_name_col = "taxon_scientific_name",
-#'   pause        = 2
 #' )
 #'
 #' iucn_data   <- output$iucn_data
@@ -82,6 +57,13 @@ map_iucn_data <- function(splist,
       result <- tryCatch(query_fn(api, g, s), error = function(e) e)
       
       is_429 <- inherits(result, "error") && grepl("429", conditionMessage(result))
+      
+      # Any other error: record a warning, so a failed query is not mistaken
+      # for a species that has no assessment
+      if (inherits(result, "error") && !is_429) {
+        warning(sprintf("Query failed for %s %s: %s", g, s, conditionMessage(result)))
+        return(list(main = NULL, syms = NULL))
+      }
       if (!is_429) return(result)
       
       if (attempt >= max_retries) {
@@ -109,17 +91,28 @@ map_iucn_data <- function(splist,
       )
   }
   
-  extract_mains <- function(results) {
-    results |>
-      dplyr::mutate(main = purrr::map(result, "main")) |>
-      dplyr::pull(main) |>
-      purrr::discard(is.null) |>
+  # Stamp each record with the name it was requested under, so records found
+  # via a synonym can still be joined back to the original species list
+  extract_mains <- function(results, source) {
+    mains <- purrr::map2(
+      results$result, results$search_term,
+      \(res, term) {
+        main <- res$main
+        if (is.null(main) || nrow(main) == 0) return(NULL)
+        dplyr::mutate(main, search_term = term, iucn_name_source = source)
+      }
+    ) |>
       dplyr::bind_rows()
+    
+    # Keep the join column even when nothing was found
+    if (ncol(mains) == 0) {
+      mains <- dplyr::tibble(search_term = character(), iucn_name_source = character())
+    }
+    mains
   }
   
-  ## validate the join column exists before we get to the join, so failures are ##
-  ## caught early with a clear message rather than surfacing as a silent all-NA join ##
-  check_sci_name_col <- function(mains_df, sci_name_col) {
+  # Fail early with a clear message if query_fn's output is not as expected
+  check_sci_name_col <- function(mains_df) {
     if (nrow(mains_df) > 0 && !sci_name_col %in% names(mains_df)) {
       stop(
         sprintf(
@@ -131,38 +124,58 @@ map_iucn_data <- function(splist,
     }
   }
   
-  results  <- run_query(splist)
-  mains_df <- extract_mains(results)
-  check_sci_name_col(mains_df, sci_name_col)
+  # Step 1: Query each binomial once (sibling subspecies share a binomial)
+  results <- splist |>
+    dplyr::distinct(search_term, Genus, Species) |>
+    run_query()
+  mains_df <- extract_mains(results, source = "direct")
+  check_sci_name_col(mains_df)
   
-  ## join key built dynamically from sci_name_col, e.g. c("search_term" = "scientific_name") ##
-  join_by <- stats::setNames("search_term", sci_name_col) |> (\(x) c(names(x) <- sci_name_col, "search_term"))()
-  
-  splist_iucn <- results |>
-    dplyr::select(-result) |>
-    dplyr::left_join(mains_df, by = stats::setNames(sci_name_col, "search_term"))
-  
-  rows_null <- results |>
-    dplyr::mutate(
-      both_null = purrr::map_lgl(result, ~ is.null(.x$main) && is.null(.x$syms))
+  # Step 2: Find species with no result
+  not_found <- results |>
+    dplyr::filter(
+      purrr::map_lgl(result, \(x) is.null(x$main) && is.null(x$syms))
     ) |>
-    dplyr::filter(both_null)
+    dplyr::select(search_term)
   
-  synonyms <- readr::read_csv(synonym_path, col_types = readr::cols())
+  # Step 3: Look up accepted names. Genus/Species become the accepted name to
+  # query, while search_term stays as the original name
+  synonyms <- readr::read_csv(synonym_path, col_types = readr::cols()) |>
+    dplyr::distinct(id, name_bi)
   
-  synmatch <- rows_null |>
-    dplyr::select(search_term) |>
-    dplyr::left_join(synonyms, by = c("search_term" = "id")) |>
-    tidyr::separate(name_bi, into = c("Genus", "Species"), sep = " ")
+  synmatch <- not_found |>
+    dplyr::inner_join(
+      synonyms,
+      by = c("search_term" = "id"),
+      relationship = "many-to-many"
+    ) |>
+    tidyr::separate(
+      name_bi, into = c("Genus", "Species"),
+      sep = " ", extra = "drop", fill = "right"
+    ) |>
+    dplyr::filter(!is.na(Genus), !is.na(Species))
   
-  results2  <- run_query(synmatch)
-  mains_df2 <- extract_mains(results2)
-  check_sci_name_col(mains_df2, sci_name_col)
+  # Step 4: Re-query with accepted names. If a name has several accepted names,
+  # keep the first one that IUCN recognises
+  results2 <- run_query(synmatch) |>
+    dplyr::filter(purrr::map_lgl(result, \(x) !is.null(x$main) && nrow(x$main) > 0)) |>
+    dplyr::distinct(search_term, .keep_all = TRUE)
+  mains_df2 <- extract_mains(results2, source = "synonym")
+  check_sci_name_col(mains_df2)
   
-  iucn_data <- dplyr::bind_rows(mains_df, mains_df2)
+  # Step 5: Combine both passes, then join to the species list by original name
+  iucn_data <- dplyr::bind_rows(mains_df, mains_df2) |>
+    dplyr::relocate(search_term, iucn_name_source)
   
-  return(list(
+  splist_iucn <- splist |>
+    dplyr::left_join(
+      iucn_data,
+      by = "search_term",
+      relationship = "many-to-many"
+    )
+  
+  list(
     iucn_data   = iucn_data,
     splist_iucn = splist_iucn
-  ))
+  )
 }

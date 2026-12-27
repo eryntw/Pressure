@@ -59,9 +59,22 @@ tar_plan(
   
   # Join tables -----
   targets::tar_target(name = iucn_summary,
-                      command = scored_trendstatus %>%
-                        dplyr::left_join(threatsum$species_summary,
-                                         by=c("scientific_name","common")) %>%
-                        dplyr::mutate(dplyr::across(where(is.numeric),~ round(.x, 2)))
+                      command = {
+                        # Step 1: Link each original name to the name IUCN uses
+                        name_key <- iucn_data$iucn_data |>
+                          dplyr::distinct(search_term, scientific_name, iucn_name_source)
+                        
+                        # Step 2: Combine scores, one row per IUCN species
+                        species_scores <- scored_trendstatus |>
+                          dplyr::left_join(threatsum$species_summary,
+                                           by = c("scientific_name", "common")) |>
+                          dplyr::mutate(dplyr::across(where(is.numeric), ~ round(.x, 2)))
+                        
+                        # Step 3: Attach scores to every original name
+                        name_key |>
+                          dplyr::left_join(species_scores,
+                                           by = "scientific_name",
+                                           relationship = "many-to-one")
+                      }
   )
 )

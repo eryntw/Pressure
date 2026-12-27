@@ -53,12 +53,24 @@ tar_plan(
   tar_target(
     pressure,
     command = {
-      pressure <- dplyr::left_join(
-        regcont_summary,
-        iucn_summary,
-        by = c("sa_taxa" = "scientific_name")
-      ) |> 
-        dplyr::left_join(sdm_summary, by = c("sa_taxa" = "search_term"))   
+      # sibling subspecies can query the same binomial twice
+      iucn_unique <- dplyr::distinct(iucn_summary)
+      
+      regcont_summary |>
+        match_to_parent("sa_taxa", iucn_unique$search_term, prefix = "iucn") |>
+        match_to_parent("sa_taxa", sdm_summary$search_term, prefix = "sdm") |>
+        dplyr::left_join(
+          iucn_unique,
+          by = c("iucn_match_name" = "search_term"),
+          relationship = "many-to-one",
+          na_matches = "never"
+        ) |>
+        dplyr::left_join(
+          sdm_summary,
+          by = c("sdm_match_name" = "search_term"),
+          relationship = "many-to-one",
+          na_matches = "never"
+        )
     }
   ),
   
